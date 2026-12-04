@@ -9,7 +9,7 @@ from redlock import RedLock
 from contextlib import contextmanager
 from django.core.cache import cache as django_cache
 
-from utils.redis import get_redis_connection
+from utils.redis import get_blocking_redis_client, get_redis_connection
 
 log = logging.getLogger(__name__)
 DEFAULT_TIMEOUT = 300
@@ -202,6 +202,7 @@ class DistributedLockingRateLimiter(LockingRateLimiter):
         super().__init__(max_rate_hz, name)
         self.timeout = timeout
 
+        self._uses_default_client = redis_client is None
         if redis_client is None:
             redis_client = get_redis_connection()
         self._client = redis_client
@@ -292,7 +293,12 @@ class DistributedLockingRateLimiter(LockingRateLimiter):
             bounded_timeout = int(math.ceil(max_wait))
             blpop_timeout = bounded_timeout if self.timeout is None else min(self.timeout, bounded_timeout)
 
-        blpop_result = self._client.blpop(lock_key, blpop_timeout)
+        client = self._client
+        if self._uses_default_client and blpop_timeout:
+            client = get_blocking_redis_client(
+                client.connection_pool, blpop_timeout
+            )
+        blpop_result = client.blpop(lock_key, blpop_timeout)
         if blpop_result is None:
             log.debug('Timeout hit')
             # Failing open creates an extra permit in finally and permanently
