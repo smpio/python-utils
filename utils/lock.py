@@ -218,12 +218,13 @@ class DistributedLockingRateLimiter(LockingRateLimiter):
 
     @contextmanager
     def get_time_frame(self, key=None, max_wait=None):
+        deadline = None if max_wait is None else time.monotonic() + max_wait
         lock_key = self._lock_key(key)
         log.debug('Requesting %s time frame...', lock_key)
 
         exists_key = self._init_queue(lock_key)
 
-        ready_time, raw_permit = self._acquire_permit(lock_key, max_wait)
+        ready_time, raw_permit = self._acquire_permit(lock_key, deadline)
 
         # Set when the acquired permit is handed back, so finally does not issue a new one.
         permit_returned = False
@@ -237,21 +238,22 @@ class DistributedLockingRateLimiter(LockingRateLimiter):
             log.debug('Current redis time: %s', redis_time)
 
             delay = ready_time - redis_time
-            if max_wait is not None and delay > max_wait:
-                # The head of the queue turned out to be further ahead than advertised
-                # (another caller pushed a later slot in between). Keep the permit.
-                log.debug('Refusing to wait %s seconds for %s', delay, lock_key)
+            if deadline is not None and max(0, delay) >= deadline - time.monotonic():
+                # BLPOP and spacing share one budget. Return the original permit unused.
                 self._client.lpush(lock_key, raw_permit)
                 permit_returned = True
-                raise RateLimitWaitTimeout(
-                    f'The acquired permit for {lock_key} is {delay:.1f}s away, max wait is {max_wait:.1f}s'
-                )
+                raise RateLimitWaitTimeout('Rate-limit permit is not ready within the remaining wait')
 
             if delay > 0:
                 log.debug('Rate limit hit! Sleeping for %s seconds', delay)
                 time.sleep(delay)
             else:
                 log.debug('Continue without delay')
+
+            if deadline is not None and time.monotonic() >= deadline:
+                self._client.lpush(lock_key, raw_permit)
+                permit_returned = True
+                raise RateLimitWaitTimeout('Rate-limit wait expired before the request started')
 
             log.debug('Running job in time frame %s...', lock_key)
             yield
@@ -276,22 +278,20 @@ class DistributedLockingRateLimiter(LockingRateLimiter):
             log.debug('Lock already exists, waiting for it')
         return exists_key
 
-    def _acquire_permit(self, lock_key, max_wait):
+    def _acquire_permit(self, lock_key, deadline):
         blpop_timeout = self.timeout
-        if max_wait is not None:
-            # The queue head is the next permit to be issued. Refuse it before blocking
-            # instead of parking the worker for a permit that is too far ahead.
+        if deadline is not None:
+            # Refuse a permit too far ahead before entering a blocking call.
             pending = self._client.lindex(lock_key, 0)
-            if pending is not None:
-                wait_ahead = self._permit_delay(pending)
-                if wait_ahead > max_wait:
-                    log.debug('Next permit for %s is %.1fs away, max wait is %.1fs', lock_key, wait_ahead, max_wait)
-                    raise RateLimitWaitTimeout(
-                        f'The next permit for {lock_key} is {wait_ahead:.1f}s away, max wait is {max_wait:.1f}s'
-                    )
-            # BLPOP accepts fractional timeouts since Redis 6, round up for older servers.
-            bounded_timeout = int(math.ceil(max_wait))
+            wait_ahead = self._permit_delay(pending) if pending is not None else 0
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or wait_ahead >= remaining:
+                raise RateLimitWaitTimeout('Rate-limit permit is not ready within the remaining wait')
+            # BLPOP accepts fractional timeouts since Redis 6; round up for older servers.
+            bounded_timeout = math.ceil(remaining)
             blpop_timeout = bounded_timeout if self.timeout is None else min(self.timeout, bounded_timeout)
+            if blpop_timeout <= 0:
+                raise RateLimitWaitTimeout('No time left to wait for a rate-limit permit')
 
         client = self._client
         if self._uses_default_client and blpop_timeout:
