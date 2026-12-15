@@ -54,6 +54,36 @@ class RateLimiterTests(unittest.TestCase):
         self.redis.lpush.assert_called_once_with('lock:test', b'105')
         self.redis.rpush.assert_not_called()
 
+    def test_blocking_pop_and_spacing_share_one_wait_budget(self):
+        self.redis.lindex.return_value = None
+        self.redis.blpop.return_value = ('lock:test', b'102')
+        with patch('utils.lock.time.monotonic', side_effect=[100, 100, 102]):
+            with self.assertRaises(RateLimitWaitTimeout):
+                with self.limiter.get_time_frame(max_wait=3):
+                    self.fail('The permit is scheduled outside the remaining wait')
+        self.redis.blpop.assert_called_once_with('lock:test', 3)
+        self.redis.lpush.assert_called_once_with('lock:test', b'102')
+        self.redis.rpush.assert_not_called()
+
+    def test_exhausted_budget_never_calls_blpop_with_zero(self):
+        self.redis.lindex.return_value = None
+        with self.assertRaises(RateLimitWaitTimeout):
+            with self.limiter.get_time_frame(max_wait=0):
+                self.fail('A request without a budget must never run')
+        self.redis.blpop.assert_not_called()
+
+    def test_sleep_overshoot_returns_permit_without_running_request(self):
+        self.redis.lindex.return_value = None
+        self.redis.blpop.return_value = ('lock:test', b'101')
+        with patch('utils.lock.time.monotonic', side_effect=[100, 100, 100, 103]), \
+                patch('utils.lock.time.sleep') as sleep:
+            with self.assertRaises(RateLimitWaitTimeout):
+                with self.limiter.get_time_frame(max_wait=2):
+                    self.fail('An expired request must never run')
+        sleep.assert_called_once_with(1)
+        self.redis.lpush.assert_called_once_with('lock:test', b'101')
+        self.redis.rpush.assert_not_called()
+
     def test_cancellation_during_spacing_returns_acquired_permit(self):
         class Cancelled(BaseException):
             pass
