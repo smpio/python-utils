@@ -1,5 +1,9 @@
 # python-utils
 
+## HTML helpers
+
+Install `html2text` to use `utils.html.html2text()`. The link and markup helpers use the standard library.
+
 ## Django Settings
 
 * `DEV_ENV`

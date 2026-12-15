@@ -29,6 +29,10 @@ def chunks(iterable, chunksize):
             yield chunk
 
 
+def clamp(x, low=0, high=1):
+    return max(low, min(high, x))
+
+
 def attrs(**kwargs):
     def decorator(obj):
         for k, v in kwargs.items():
