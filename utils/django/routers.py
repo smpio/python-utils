@@ -15,3 +15,13 @@ class NoDetailTrailingSlashMixin:
 
 class Router(NoDetailTrailingSlashMixin, routers.DefaultRouter):
     pass
+
+
+class OnlyResourceTrailingSlashRouter(Router):
+    """Keep the trailing slash on the list route and strip it from actions and detail routes."""
+
+    @staticmethod
+    def _fix_route(route):
+        if route.url == '^{prefix}{trailing_slash}$':
+            return route
+        return route._replace(url=route.url.replace('{trailing_slash}', ''))

@@ -1,6 +1,7 @@
 import datetime
 
 from django.utils import timezone
+from rest_framework import serializers
 from rest_framework.serializers import CharField
 from rest_framework.serializers import ChoiceField
 from rest_framework.serializers import DateTimeField
@@ -88,3 +89,30 @@ class UTCDateTimeField(DateTimeField):
         if timezone.is_naive(value):
             value = value.replace(tzinfo=datetime.timezone.utc)
         return value.astimezone(datetime.timezone.utc).isoformat().replace('+00:00', 'Z')
+
+
+class SerializerEnumField(serializers.ChoiceField):
+    def __init__(self, enum_class, **kwargs):
+        choices = [(m.name, m) for m in enum_class]
+        super().__init__(choices, **kwargs)
+        self._enum_class = enum_class
+
+    def to_internal_value(self, data):
+        internal = super().to_internal_value(data)
+        return self._enum_class[internal]
+
+    def to_representation(self, medium):
+        if isinstance(medium, str):
+            return medium
+        return super().to_representation(medium.name)
+
+
+class QueryParamsListSerializer(serializers.ListSerializer):
+    def get_value(self, dictionary):
+        field_name = self.field_name
+        if self.field_name not in dictionary:
+            field_name += '[]'
+        value = dictionary.getlist(field_name, serializers.empty)
+        if isinstance(value, list) and len(value) == 1:
+            value = value[0].split(',')
+        return value
