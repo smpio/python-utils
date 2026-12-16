@@ -5,6 +5,7 @@ import math
 import logging
 import itertools
 import threading
+from uuid import uuid4
 from redlock import RedLock
 from contextlib import contextmanager
 from django.core.cache import cache as django_cache
@@ -208,6 +209,66 @@ class FakeLockingRateLimiter(LockingRateLimiter):
         yield
 
 
+# Keep the deployed numeric list and :exists keys. Legacy BLPOP callers and
+# lease callers always contend for the same permit.
+_ACQUIRE_LEASE = '''
+local queue, marker, owner = KEYS[1], KEYS[2], KEYS[3]
+local id, lease_ms, marker_ms = ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3])
+local t = redis.call('TIME')
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+local lease = redis.call('GET', owner)
+local expires = lease and tonumber(string.match(lease, ':(.+)$'))
+if expires and expires > now then
+    if string.match(lease, '^([^:]+):') == id then
+        return 0
+    end
+    return -1
+end
+
+local ready = redis.call('LINDEX', queue, 0)
+if ready and tonumber(ready) > now then
+    return math.ceil((tonumber(ready) - now) * 1000)
+end
+if not ready and redis.call('EXISTS', marker) == 1 then
+    -- An empty legacy list can mean an untracked holder. During a rolling
+    -- upgrade only the legacy marker's expiry may reinitialize that list.
+    -- Legacy GETSET followed by a crash can leave a marker with no TTL.
+    if redis.call('PTTL', marker) == -1 then
+        redis.call('PEXPIRE', marker, marker_ms)
+    end
+    return math.max(redis.call('PTTL', marker), 1)
+end
+
+if ready then
+    redis.call('LPOP', queue)
+end
+redis.call('SET', marker, '1', 'PX', marker_ms)
+-- Keep expired ownership long enough to recognize a lost tracked permit
+-- even when external waiters keep the legacy marker alive.
+redis.call('SET', owner, id .. ':' .. string.format('%.6f', now + lease_ms / 1000),
+           'PX', marker_ms * 2)
+return 0
+'''
+
+_RELEASE_LEASE = '''
+local queue, marker, owner = KEYS[1], KEYS[2], KEYS[3]
+local lease = redis.call('GET', owner)
+if not lease or string.match(lease, '^([^:]+):') ~= ARGV[1] then
+    return 0
+end
+local t = redis.call('TIME')
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+if tonumber(string.match(lease, ':(.+)$')) <= now then
+    return 0
+end
+redis.call('SET', marker, '1', 'PX', ARGV[2])
+redis.call('RPUSH', queue, string.format('%.6f', now + tonumber(ARGV[3])))
+redis.call('PEXPIRE', queue, ARGV[2])
+redis.call('DEL', owner)
+return 1
+'''
+
+
 class DistributedLockingRateLimiter(LockingRateLimiter):
     """
     Allows you to run some code at specified rate and locking during operation.
@@ -215,10 +276,14 @@ class DistributedLockingRateLimiter(LockingRateLimiter):
     Requires Redis at least 2.6 (with Lua).
     """
 
-    def __init__(self, max_rate_hz, name, timeout=60, redis_client=None):
+    def __init__(self, max_rate_hz, name, timeout=60, redis_client=None, *,
+                 permit_guard=None):
         self._max_rate = self._min_delay = 0
         super().__init__(max_rate_hz, name)
         self.timeout = timeout
+        self._permit_guard = permit_guard
+        if permit_guard is not None and (timeout is None or timeout <= 0):
+            raise ValueError('Recoverable permits require a finite positive lease timeout')
 
         self._uses_default_client = redis_client is None
         if redis_client is None:
@@ -238,6 +303,11 @@ class DistributedLockingRateLimiter(LockingRateLimiter):
     def get_time_frame(self, key=None, max_wait=None):
         deadline = None if max_wait is None else time.monotonic() + max_wait
         lock_key = self._lock_key(key)
+        if self._permit_guard is not None:
+            with self._leased_time_frame(lock_key, deadline):
+                yield
+            return
+
         log.debug('Requesting %s time frame...', lock_key)
 
         exists_key = self._init_queue(lock_key)
@@ -278,6 +348,51 @@ class DistributedLockingRateLimiter(LockingRateLimiter):
         finally:
             if not permit_returned:
                 self._release_permit(lock_key, exists_key)
+
+    @contextmanager
+    def _leased_time_frame(self, queue, deadline):
+        keys = (queue, queue + ':exists', queue + ':owner')
+        owner = uuid4().hex
+        marker_ms = math.ceil(self.timeout * 1000)
+        # Limit the in-process use of the permit to less than the legacy
+        # marker's TTL, even if a legacy waiter rewrites that marker.
+        hold_seconds = self.timeout * 0.8
+        lease_ms = math.ceil(self.timeout * 0.9 * 1000)
+        wait_until = time.monotonic() + self.timeout
+        if deadline is not None:
+            wait_until = min(wait_until, deadline)
+        needs_release = False
+        try:
+            while True:
+                started = time.monotonic()
+                remaining = wait_until - started
+                if remaining <= 0:
+                    raise RateLimitWaitTimeout('Timed out waiting for a rate-limit permit')
+                needs_release = True
+                delay_ms = self._client.eval(
+                    _ACQUIRE_LEASE, len(keys), *keys,
+                    owner, lease_ms, marker_ms,
+                )
+                if delay_ms == 0:
+                    break
+                needs_release = False
+                poll_delay = 0.25 if delay_ms < 0 else min(0.25, delay_ms / 1000)
+                time.sleep(min(poll_delay, max(0, wait_until - time.monotonic())))
+
+            now = time.monotonic()
+            if now >= wait_until or now >= started + hold_seconds:
+                raise RateLimitWaitTimeout('Rate-limit wait expired before the request started')
+            with self._permit_guard(started + hold_seconds - now):
+                yield
+        finally:
+            # Even an interrupted or lost acquisition response may have
+            # committed in Redis. Releasing by owner is always safe to try.
+            if needs_release:
+                try:
+                    self._client.eval(_RELEASE_LEASE, len(keys), *keys, owner, marker_ms, self._min_delay)
+                except Exception:
+                    # Preserve the VK result. An unreturned permit expires.
+                    log.warning('Could not release the rate-limit permit', exc_info=True)
 
     def _lock_key(self, key):
         lock_key = f'lock:{self.name}:{key}' if key else f'lock:{self.name}'

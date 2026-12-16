@@ -4,6 +4,8 @@ from utils.lock import DistributedLockingRateLimiter, RateLimitWaitTimeout
 
 
 class RateLimitMixin:
+    rate_limit_options = None
+
     default_rate_limits = ()
 
     def __init__(self, *args, **kwargs):
@@ -16,7 +18,8 @@ class RateLimitMixin:
         # so a congested shared token cannot eat the caller's whole budget.
         request = args[0] if args else kwargs.get('request')
         max_wait = getattr(request, 'rate_limit_max_wait', None)
-        rate_limiters = (DistributedLockingRateLimiter(rate_hz, limiter_name)
+        options = self.rate_limit_options or {}
+        rate_limiters = (DistributedLockingRateLimiter(rate_hz, limiter_name, **options)
                          for rate_hz, limiter_name in self.rate_limits)
         ctx_managers = (limiter.get_time_frame(max_wait=max_wait) for limiter in rate_limiters)
 
