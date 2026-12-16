@@ -51,6 +51,53 @@ class TracingMixin:
             return ret
 
 
+class MaxEtaPrefetchMixin:
+    eta_prefetch_count = None
+
+    def start_strategy(self, app, consumer, **kwargs):
+        return super().start_strategy(app, self._wrap_consumer(consumer), **kwargs)
+
+    @classmethod
+    def _wrap_consumer(cls, consumer):
+        import wrapt
+
+        class ConsumerWrapper(wrapt.ObjectProxy):
+            timer = cls._wrap_timer(consumer.timer, consumer)
+
+        return ConsumerWrapper(consumer)
+
+    @classmethod
+    def _wrap_timer(cls, timer, consumer):
+        """
+        Wraps timer used by celery.worker.strategy:default
+        """
+        import wrapt
+
+        class TimerWrapper(wrapt.ObjectProxy):
+            def call_at(self, eta, fun, args=(), kwargs=None, priority=0):
+                if kwargs is None:
+                    kwargs = {}
+                assert len(args) == 1
+                req = args[0]
+                assert hasattr(req, 'reject')
+
+                if cls._should_requeue(consumer):
+                    consumer.qos.decrement_eventually()
+                    req.reject(requeue=True)
+                else:
+                    timer.call_at(eta, fun, args=args, kwargs=kwargs, priority=priority)
+
+        return TimerWrapper(timer)
+
+    @classmethod
+    def _should_requeue(cls, consumer):
+        if cls.eta_prefetch_count is None:
+            return False
+        qos = consumer.qos.value
+        max_qos = consumer.pool.num_processes * consumer.prefetch_multiplier + cls.eta_prefetch_count
+        return qos > max_qos
+
+
 class TimeLimitPropertiesMixin:
     @property
     def effective_soft_time_limit(self):

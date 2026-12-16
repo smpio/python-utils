@@ -153,5 +153,17 @@ class RateLimiterTests(unittest.TestCase):
         self.assertEqual(limiter.get_time_frame.call_args.kwargs['max_wait'], 2.5)
 
 
+class RateLimitMixinConfigurationTest(unittest.TestCase):
+    def test_each_client_copies_the_configured_defaults(self):
+        class Client(RateLimitMixin, BaseApiClient):
+            default_rate_limits = ((9, 'provider'),)
+
+        first = Client()
+        second = Client()
+        first.rate_limits.append((2, 'per-account'))
+        self.assertEqual(second.rate_limits, [(9, 'provider')])
+        self.assertEqual(Client.default_rate_limits, ((9, 'provider'),))
+
+
 if __name__ == '__main__':
     unittest.main()

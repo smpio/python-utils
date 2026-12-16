@@ -14,6 +14,7 @@ from utils.redis import get_blocking_redis_client, get_redis_connection
 log = logging.getLogger(__name__)
 DEFAULT_TIMEOUT = 300
 long_lock_ttl = 30
+_reentrant_locks = threading.local()
 
 
 class RateLimitWaitTimeout(TimeoutError):
@@ -21,20 +22,34 @@ class RateLimitWaitTimeout(TimeoutError):
 
 
 @contextmanager
-def get_lock(lockname, timeout=DEFAULT_TIMEOUT, retry_times=1, retry_delay=200):
+def get_lock(lockname, timeout=DEFAULT_TIMEOUT, retry_times=1, retry_delay=200, reentrant=False):
+    """Acquire a Redis lock, optionally allowing nesting in the owning thread."""
     redis_client = get_redis_connection()
+    if reentrant:
+        held_locks = getattr(_reentrant_locks, 'held', None)
+        if held_locks is None:
+            held_locks = _reentrant_locks.held = set()
+        lock_id = (redis_client.connection_pool, lockname)
+        if lock_id in held_locks:
+            yield True
+            return
 
     if timeout is None:
         # redlock doesn't support infinite timeout
         # anyway it's bad idea to have infinite lock
         timeout = DEFAULT_TIMEOUT
 
-    lock = RedLock(lockname, [redis_client], retry_times=retry_times, retry_delay=retry_delay, ttl=int(timeout * 1000))
+    lock = RedLock(lockname, [redis_client], retry_times=retry_times, retry_delay=int(retry_delay),
+                   ttl=int(timeout * 1000))
     got_lock = lock.acquire()
+    if got_lock and reentrant:
+        held_locks.add(lock_id)
     try:
         yield got_lock
     finally:
         if got_lock:
+            if reentrant:
+                held_locks.remove(lock_id)
             lock.release()
 
 
@@ -76,13 +91,16 @@ class LongLockUpdateThread(threading.Thread):
             time.sleep(delay)
 
 
-def get_lock_function(name_prefix, default_timeout=None, name_separator=':'):
+def get_lock_function(name_prefix, default_timeout=None, name_separator=':', *,
+                      retry_times=1, retry_delay=200, reentrant=False):
     @contextmanager
     def func(*name_parts, **kwargs):
-        timeout = kwargs.get('timeout', default_timeout)
         name_parts = itertools.chain((name_prefix,), name_parts)
         lockname = name_separator.join(str(part) for part in name_parts)
-        with get_lock(lockname, timeout=timeout) as lock:
+        with get_lock(lockname, timeout=kwargs.get('timeout', default_timeout),
+                      retry_times=kwargs.get('retry_times', retry_times),
+                      retry_delay=kwargs.get('retry_delay', retry_delay),
+                      reentrant=kwargs.get('reentrant', reentrant)) as lock:
             yield lock
     return func
 

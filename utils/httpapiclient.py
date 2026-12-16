@@ -4,9 +4,11 @@ from utils.lock import DistributedLockingRateLimiter, RateLimitWaitTimeout
 
 
 class RateLimitMixin:
+    default_rate_limits = ()
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.rate_limits = []
+        self.rate_limits = list(self.default_rate_limits)
 
     def _request_once(self, *args, **kwargs):
         # TODO: optimize

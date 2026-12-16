@@ -16,6 +16,10 @@ class PostTransactionMixin:
 
         return original_apply_async(*args, **kwargs)
 
+    def original_apply_async(self, *args, **kwargs):
+        """Publish immediately, even when called from a transaction."""
+        return super().apply_async(*args, **kwargs)
+
 
 class AtomicMixin:
     using = DEFAULT_DB_ALIAS
