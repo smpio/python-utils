@@ -1,9 +1,12 @@
 import logging
 import json
 import urllib.parse
+from contextlib import ExitStack
 
 from django.core.exceptions import RequestDataTooBig
 from django.utils.encoding import escape_uri_path
+
+from utils.log_context import log_context
 
 log = logging.getLogger(__name__)
 
@@ -104,3 +107,22 @@ class LogRequestMiddleware:
             if isinstance(data[k], (dict, list)):
                 data[k] = self._sanitize_dict_deep(data[k])
         return data
+
+
+def user_log_context_middleware(get_response):
+    def middleware(request):
+        with ExitStack() as stack:
+            request._user_log_context = stack
+            try:
+                set_request_user_log_context(request, request.user)
+                return get_response(request)
+            finally:
+                del request._user_log_context
+    return middleware
+
+
+def set_request_user_log_context(request, user):
+    # DRF authentication and login can resolve the user after middleware runs.
+    stack = getattr(request, '_user_log_context', None)
+    if stack is not None:
+        stack.enter_context(log_context(user_id=user.pk if user.is_authenticated else None))
